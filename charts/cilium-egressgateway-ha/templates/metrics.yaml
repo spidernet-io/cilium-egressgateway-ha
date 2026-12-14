@@ -38,5 +38,11 @@ spec:
   endpoints:
   - port: metrics
     interval: {{ $.Values.serviceMonitor.interval }}
+    {{- if eq $component "agent" }}
+    # Agent metrics carry no node label; the controller ones already have their own.
+    relabelings:
+    - sourceLabels: [__meta_kubernetes_pod_node_name]
+      targetLabel: node
+    {{- end }}
 {{- end }}
 {{- end }}

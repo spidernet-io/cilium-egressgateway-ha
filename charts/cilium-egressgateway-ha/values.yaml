@@ -144,3 +144,17 @@ serviceMonitor:
   enabled: false
   interval: 30s
   labels: {}
+
+# Creates a GrafanaDashboard (grafana.integreatly.org/v1beta1, requires the
+# Grafana Operator CRDs) from dashboards/egressgateway-ha.json. The JSON can
+# also be imported into Grafana by hand.
+grafanaDashboard:
+  enabled: false
+  # Defaults to the release namespace.
+  namespace: ""
+  labels: {}
+  # Selects the Grafana instances to import the dashboard into. Required.
+  instanceSelector: {}
+  # Required when the dashboard is in another namespace than the Grafana instance.
+  allowCrossNamespaceImport: false
+  folder: ""

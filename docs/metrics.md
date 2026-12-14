@@ -18,6 +18,17 @@ serviceMonitor:
   labels: {}        # 按 Prometheus 的 serviceMonitorSelector 填写
 ```
 
+agent 的 ServiceMonitor 会把 Pod 所在节点写到 `node` label 上，用来区分出口 IP 在哪个节点。
+
+DaoCloud Insight 只采集带 `operator.insight.io/managed-by: insight` label 的 ServiceMonitor：
+
+```yaml
+serviceMonitor:
+  enabled: true
+  labels:
+    operator.insight.io/managed-by: insight
+```
+
 手动查看：
 
 ```console
@@ -94,7 +105,42 @@ controller 和 agent 基于 controller-runtime，同一个端口上还有它自�
 
 此外还有 Go 运行时和进程的 metrics（`go_*`、`process_*`）。
 
-## 5. 告警规则示例
+## 5. Grafana 面板
+
+chart 自带面板 [`charts/cilium-egressgateway-ha/dashboards/egressgateway-ha.json`](../charts/cilium-egressgateway-ha/dashboards/egressgateway-ha.json)，包括：
+
+- Overview：当前主网关；Ready 状态，不正常时显示第一个异常的 condition；可用出口节点数；主网关上 agent 和 cilium-agent 是否就绪；所选时间范围内的切换次数、平均切换耗时和距上次切换的时间；agent 异常（重复出口 IP、DAD 冲突、出口 IP 操作失败、GARP 发送失败）；
+- Egress nodes：每个出口节点的角色、是否可用、TCP 探测结果、连续失败次数、探测耗时 p99 和出口 IP 数；TCP 探测耗时（p50、p99）和连续失败次数的趋势；各节点角色和可用性的历史，可以看出切换发生的时间；
+- Switches and egress IPs：按 reason 的切换次数、各出口 IP 所在的节点和网卡、agent 异常的趋势。
+
+可以在 Grafana 中手动导入这个 JSON，导入后在 `Data source` 变量中选择 Prometheus 数据源。安装了 Grafana Operator 时，可以让 chart 创建 `GrafanaDashboard`：
+
+```yaml
+grafanaDashboard:
+  enabled: true
+  namespace: ""                    # 默认为 release 所在的命名空间
+  labels: {}
+  instanceSelector:                # 选择要导入面板的 Grafana 实例，必填
+    matchLabels:
+      dashboards: grafana
+  allowCrossNamespaceImport: false # 面板和 Grafana 实例不在同一个命名空间时设为 true
+  folder: ""
+```
+
+DaoCloud Insight 的配置：
+
+```yaml
+grafanaDashboard:
+  enabled: true
+  labels:
+    operator.insight.io/managed-by: insight
+  instanceSelector:
+    matchLabels:
+      operator.insight.io/managed-by: insight
+  allowCrossNamespaceImport: true
+```
+
+## 6. 告警规则示例
 
 ```yaml
 groups:

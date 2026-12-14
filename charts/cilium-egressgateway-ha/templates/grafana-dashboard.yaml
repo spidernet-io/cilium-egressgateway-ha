@@ -1,0 +1,26 @@
+{{- with .Values.grafanaDashboard }}
+{{- if .enabled }}
+{{- if empty .instanceSelector }}
+{{- fail "grafanaDashboard.instanceSelector must not be empty" }}
+{{- end }}
+apiVersion: grafana.integreatly.org/v1beta1
+kind: GrafanaDashboard
+metadata:
+  name: {{ include "egwha.fullname" $ }}
+  namespace: {{ .namespace | default $.Release.Namespace }}
+  labels:
+    {{- include "egwha.labels" $ | nindent 4 }}
+    {{- with .labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  instanceSelector:
+    {{- toYaml .instanceSelector | nindent 4 }}
+  allowCrossNamespaceImport: {{ .allowCrossNamespaceImport }}
+  {{- with .folder }}
+  folder: {{ . | quote }}
+  {{- end }}
+  json: |
+    {{- $.Files.Get "dashboards/egressgateway-ha.json" | nindent 4 }}
+{{- end }}
+{{- end }}
