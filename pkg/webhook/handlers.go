@@ -1,3 +1,6 @@
+// Copyright 2026 Authors of spidernet-io
+// SPDX-License-Identifier: Apache-2.0
+
 // Package webhook validates and defaults managed CiliumEgressGatewayPolicies
 // and validates EgressGatewayHA. Only static checks are done here; whether an
 // egress IP really works is reported at runtime through the conditions.

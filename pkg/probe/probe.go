@@ -1,3 +1,6 @@
+// Copyright 2026 Authors of spidernet-io
+// SPDX-License-Identifier: Apache-2.0
+
 // Package probe checks whether nodes are alive by opening TCP connections to them.
 //
 // A probe succeeds when the connection is established or refused (ECONNREFUSED):

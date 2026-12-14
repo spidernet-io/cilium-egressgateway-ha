@@ -60,3 +60,7 @@ the GitHub release with notes generated from the merged pull requests. A tag suc
 
 Every commit merged into `main` pushes the multi-arch images with the commit sha and `latest`
 tags. Lint and e2e tests run on pull requests only.
+
+## License
+
+This project is licensed under the [Apache License 2.0](LICENSE).

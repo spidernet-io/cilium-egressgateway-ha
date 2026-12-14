@@ -1,3 +1,6 @@
+// Copyright 2026 Authors of spidernet-io
+// SPDX-License-Identifier: Apache-2.0
+
 // Package controller decides which node is the active egress gateway and moves
 // the active label to it with a two-phase switch:
 //

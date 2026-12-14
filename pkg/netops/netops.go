@@ -1,3 +1,6 @@
+// Copyright 2026 Authors of spidernet-io
+// SPDX-License-Identifier: Apache-2.0
+
 // Package netops manages egress IPs on a network interface: it adds and
 // removes /32 addresses tagged with an address label, runs duplicate address
 // detection (DAD) and sends gratuitous ARP.

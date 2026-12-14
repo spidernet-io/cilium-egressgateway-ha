@@ -22,7 +22,7 @@ all: generate build test
 
 .PHONY: generate
 generate:
-	$(CONTROLLER_GEN) object paths=./api/...
+	$(CONTROLLER_GEN) object:headerFile=hack/boilerplate.go.txt paths=./api/...
 	$(CONTROLLER_GEN) crd paths=./api/... output:crd:dir=$(CHART)/crds
 
 .PHONY: build

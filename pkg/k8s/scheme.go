@@ -1,3 +1,6 @@
+// Copyright 2026 Authors of spidernet-io
+// SPDX-License-Identifier: Apache-2.0
+
 // Package k8s holds Kubernetes helpers shared by the controller and the agent.
 package k8s
 
