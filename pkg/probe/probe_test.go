@@ -14,6 +14,10 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	"github.com/spidernet-io/cilium-egressgateway-ha/pkg/metrics"
 )
 
 func TestOnce(t *testing.T) {
@@ -200,6 +204,7 @@ func TestProberSetTargets(t *testing.T) {
 	}}
 	p := New(cfg, f.dial, nil)
 	defer p.Stop()
+	metrics.EgressNodeProbeDuration.Reset()
 
 	p.SetTargets(map[string]netip.Addr{
 		"n1": netip.MustParseAddr("10.0.0.1"),
@@ -210,6 +215,10 @@ func TestProberSetTargets(t *testing.T) {
 		r2, _ := p.Get("n2")
 		return r1.Failed() && r2.Reachable()
 	})
+	// Only successful probes are observed.
+	if got := testutil.CollectAndCount(metrics.EgressNodeProbeDuration); got != 1 {
+		t.Errorf("probe duration series = %d, want 1 (n2)", got)
+	}
 
 	// Changing the IP of n1 restarts it with a fresh result; removing n2 stops it.
 	p.SetTargets(map[string]netip.Addr{"n1": netip.MustParseAddr("10.0.0.3")})
@@ -220,6 +229,10 @@ func TestProberSetTargets(t *testing.T) {
 		r, _ := p.Get("n1")
 		return r.Reachable() && r.Addr == "10.0.0.3:10250"
 	})
+	// The removed target's series is deleted, n1 is observed on its new IP.
+	if got := testutil.CollectAndCount(metrics.EgressNodeProbeDuration); got != 1 {
+		t.Errorf("probe duration series = %d, want 1 (n1)", got)
+	}
 	f.mu.Lock()
 	n2Calls := f.calls["10.0.0.2:10250"]
 	f.mu.Unlock()

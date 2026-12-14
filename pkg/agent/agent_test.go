@@ -52,6 +52,8 @@ type fakeOps struct {
 	// found is returned by FindInterface; empty means not found.
 	found     string
 	findInput []netip.Addr
+	// addErr and announceErr make Add and Announce fail.
+	addErr, announceErr error
 }
 
 func newFakeOps() *fakeOps {
@@ -77,6 +79,9 @@ func (f *fakeOps) ListAll() (map[string][]netip.Addr, error) {
 }
 
 func (f *fakeOps) Add(iface string, ip netip.Addr) error {
+	if f.addErr != nil {
+		return f.addErr
+	}
 	if _, ok := f.ifaces[iface]; !ok {
 		return netops.ErrInterfaceNotFound
 	}
@@ -109,6 +114,9 @@ func (f *fakeOps) FindInterface(ips []netip.Addr) (string, error) {
 }
 
 func (f *fakeOps) Announce(_ string, ip netip.Addr) error {
+	if f.announceErr != nil {
+		return f.announceErr
+	}
 	f.announced = append(f.announced, ip)
 	return nil
 }
@@ -347,6 +355,36 @@ func TestActiveNodeConflict(t *testing.T) {
 	}
 	if !s.active.Ready || s.cond.Status != metav1.ConditionTrue || s.cond.LastTransitionTime.Equal(&firstTransition) {
 		t.Fatalf("after conflict resolved: status = %+v, condition = %+v", s.active, s.cond)
+	}
+}
+
+func TestOperationErrorMetrics(t *testing.T) {
+	e := newEnv(t, nil, egwha(node), policy("a", "172.18.0.200", true))
+	addBefore := testutil.ToFloat64(metrics.AgentIPOperationErrorsTotal.WithLabelValues(metrics.OpAdd))
+	garpBefore := testutil.ToFloat64(metrics.AgentGARPFailuresTotal)
+
+	e.ops.addErr = errors.New("operation not permitted")
+	if err := e.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.ToFloat64(metrics.AgentIPOperationErrorsTotal.WithLabelValues(metrics.OpAdd)) - addBefore; got != 1 {
+		t.Errorf("agent_ip_operation_errors_total{add} increased by %v, want 1", got)
+	}
+	if e.status.cond.Reason != v1alpha1.ReasonConfigureFailed {
+		t.Errorf("condition = %+v, want ConfigureFailed", e.status.cond)
+	}
+
+	// The IP is added but the GARP fails: counted, the IP stays configured.
+	e.ops.addErr = nil
+	e.ops.announceErr = errors.New("network is down")
+	if err := e.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.ToFloat64(metrics.AgentGARPFailuresTotal) - garpBefore; got != 1 {
+		t.Errorf("agent_garp_failures_total increased by %v, want 1", got)
+	}
+	if !e.status.active.Ready {
+		t.Errorf("status = %+v, want ready", e.status.active)
 	}
 }
 

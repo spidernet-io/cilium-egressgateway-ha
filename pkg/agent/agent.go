@@ -284,6 +284,7 @@ func (r *Reconciler) releaseAll(ctx context.Context) error {
 	for iface, ips := range all {
 		for _, ip := range ips {
 			if err := r.Ops.Del(iface, ip); err != nil {
+				metrics.AgentIPOperationErrorsTotal.WithLabelValues(metrics.OpDel).Inc()
 				errs = append(errs, err)
 				continue
 			}
@@ -343,6 +344,7 @@ func (r *Reconciler) configure(ctx context.Context, egw *v1alpha1.EgressGatewayH
 				continue
 			}
 			if err := r.Ops.Del(name, ip); err != nil {
+				metrics.AgentIPOperationErrorsTotal.WithLabelValues(metrics.OpDel).Inc()
 				errs = append(errs, err)
 				continue
 			}
@@ -373,16 +375,19 @@ func (r *Reconciler) configure(ctx context.Context, egw *v1alpha1.EgressGatewayH
 				metrics.AgentConflictsTotal.WithLabelValues(ip.String()).Inc()
 				conflicts = append(conflicts, c.Error()+", not added")
 			} else {
+				metrics.AgentIPOperationErrorsTotal.WithLabelValues(metrics.OpDetect).Inc()
 				failures = append(failures, fmt.Sprintf("%s: %v", ip, err))
 			}
 			continue
 		}
 		if err := r.Ops.Add(iface, ip); err != nil {
+			metrics.AgentIPOperationErrorsTotal.WithLabelValues(metrics.OpAdd).Inc()
 			failures = append(failures, fmt.Sprintf("%s: %v", ip, err))
 			continue
 		}
 		log.Info("added egress IP", "interface", iface, "ip", ip)
 		if err := r.Ops.Announce(iface, ip); err != nil {
+			metrics.AgentGARPFailuresTotal.Inc()
 			log.Error(err, "failed to send gratuitous ARP", "ip", ip)
 		} else {
 			log.V(1).Info("sent gratuitous ARP", "interface", iface, "ip", ip)
@@ -401,6 +406,7 @@ func (r *Reconciler) configure(ctx context.Context, egw *v1alpha1.EgressGatewayH
 		r.lastGARP = now
 		for _, ip := range configured {
 			if err := r.Ops.Announce(iface, ip); err != nil {
+				metrics.AgentGARPFailuresTotal.Inc()
 				log.Error(err, "failed to send gratuitous ARP", "ip", ip)
 			} else {
 				log.V(1).Info("sent periodic gratuitous ARP", "interface", iface, "ip", ip)

@@ -42,7 +42,7 @@ status:
 - CRD schema 中用 CEL 规则（`self.metadata.name == 'default'`）限制只能创建一个实例。
 - `kubectl get egressgatewayha` 通过 printer columns 显示 `ACTIVE`（`spec.activeNode`）、`REACHABLE`、`READY`、`AGE`。
 - status 中不单独记录"已经完成切换的节点"。切换是否完成，以 `egressgateway-ha.spidernet.io/active-node` label 实际所在的节点为准，避免维护一份需要和 label 保持一致的状态。
-- 进行中的切换记录在 annotation `egressgateway-ha.spidernet.io/switch` 中（JSON：`from`、`to`、`reason`、`message`），和 `spec.activeNode` 在同一次 patch 中写入，切换完成后删除。controller 重启后据此继续切换，并在完成时写出 `ActiveNodeElected` 的 reason。`spec.activeNode` 变化了、但 annotation 中的 `to` 不等于它时，说明是运维修改的，按手动切换处理。
+- 进行中的切换记录在 annotation `egressgateway-ha.spidernet.io/switch` 中（JSON：`from`、`to`、`reason`、`message`、`startTime`），和 `spec.activeNode` 在同一次 patch 中写入，切换完成后删除。controller 重启后据此继续切换，并在完成时写出 `ActiveNodeElected` 的 reason。`spec.activeNode` 变化了、但 annotation 中的 `to` 不等于它时，说明是运维修改的，按手动切换处理。
 
 ### 1.2 spec 的创建方式
 
@@ -316,13 +316,19 @@ controller 的 metrics 在 `controller.metricsPort`（默认 8080），只有工
 | metric | 类型 | 含义 |
 |---|---|---|
 | `egressgateway_ha_switches_total{reason}` | counter | 开始的切换次数，reason 为 `Initial`、`Failover`、`Manual`、`EgressNodeRemoved` |
+| `egressgateway_ha_switch_duration_seconds{reason}` | histogram | 从开始切换到切换完成的耗时，开始时间记录在 switch annotation 的 `startTime` 中 |
+| `egressgateway_ha_last_switch_timestamp_seconds` | gauge | 最近一次切换完成的 Unix 时间 |
 | `egressgateway_ha_active_node{node}` | gauge | `spec.activeNode` 对应的节点为 1 |
 | `egressgateway_ha_condition{type,status,reason}` | gauge | 每个 condition 当前的 status 和 reason 为 1，例如告警 `Switching` 的 `NoAvailableEgressNode`、`GatewayReady` 的 `EgressIPConflict` |
 | `egressgateway_ha_egress_node_reachable{node}` | gauge | 出口节点最近一次 TCP 探测成功为 1 |
+| `egressgateway_ha_egress_node_probe_consecutive_failures{node}` | gauge | 出口节点 TCP 探测连续失败的次数 |
+| `egressgateway_ha_egress_node_probe_duration_seconds{node}` | histogram | 出口节点成功的 TCP 探测耗时 |
 | `egressgateway_ha_egress_node_available{node}` | gauge | 出口节点可以成为主网关为 1 |
 | `egressgateway_ha_active_node_component_ready{component}` | gauge | 主网关上的 `agent`、`cilium-agent` 就绪为 1，不触发切换 |
 | `egressgateway_ha_agent_egress_ip{interface,ip}` | gauge | 本节点网卡上被管理的出口 IP |
 | `egressgateway_ha_agent_dad_conflicts_total{ip}` | counter | 重复地址检测发现冲突的次数 |
+| `egressgateway_ha_agent_ip_operation_errors_total{op}` | counter | 出口 IP 操作失败的次数，op 为 `add`、`del`、`detect` |
+| `egressgateway_ha_agent_garp_failures_total` | counter | 免费 ARP 发送失败的次数 |
 
 Event：
 

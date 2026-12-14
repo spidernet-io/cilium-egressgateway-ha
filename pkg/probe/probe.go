@@ -20,6 +20,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/spidernet-io/cilium-egressgateway-ha/pkg/metrics"
 )
 
 type Config struct {
@@ -128,11 +130,15 @@ func New(cfg Config, dial DialFunc, onChange func(name string)) *Prober {
 func (p *Prober) SetTargets(ips map[string]netip.Addr) {
 	p.mu.Lock()
 	var stopped []*target
+	var removed []string
 	for name, t := range p.targets {
 		if ip, ok := ips[name]; !ok || p.addr(ip) != t.addr {
 			t.cancel()
 			stopped = append(stopped, t)
 			delete(p.targets, name)
+			if !ok {
+				removed = append(removed, name)
+			}
 		}
 	}
 	for name, ip := range ips {
@@ -148,6 +154,10 @@ func (p *Prober) SetTargets(ips map[string]netip.Addr) {
 	p.mu.Unlock()
 	for _, t := range stopped {
 		<-t.done
+	}
+	// After the goroutines exit, so a late probe cannot recreate the series.
+	for _, name := range removed {
+		metrics.EgressNodeProbeDuration.DeleteLabelValues(name)
 	}
 }
 
@@ -173,10 +183,15 @@ func (p *Prober) run(ctx context.Context, name string, t *target) {
 	defer close(t.done)
 	for {
 		dctx, cancel := context.WithTimeout(ctx, p.cfg.Timeout)
+		start := time.Now()
 		err := p.dial(dctx, t.addr)
+		elapsed := time.Since(start)
 		cancel()
 		if ctx.Err() != nil {
 			return
+		}
+		if err == nil {
+			metrics.EgressNodeProbeDuration.WithLabelValues(name).Observe(elapsed.Seconds())
 		}
 
 		p.mu.Lock()
