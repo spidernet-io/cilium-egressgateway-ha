@@ -16,6 +16,7 @@ import (
 
 	ciliumv2 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2"
 	slimv1 "github.com/cilium/cilium/pkg/k8s/slim/k8s/apis/meta/v1"
+	"github.com/go-logr/logr/funcr"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -23,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/spidernet-io/cilium-egressgateway-ha/api/v1alpha1"
@@ -163,6 +165,8 @@ type env struct {
 	ops    *fakeOps
 	status *fakeStatus
 	now    time.Time
+	// logs holds the info logs of the reconciles.
+	logs []string
 }
 
 func newEnv(t *testing.T, funcs *interceptor.Funcs, objs ...client.Object) *env {
@@ -185,12 +189,38 @@ func newEnv(t *testing.T, funcs *interceptor.Funcs, objs ...client.Object) *env 
 
 func (e *env) reconcile(t *testing.T) error {
 	t.Helper()
-	res, err := e.r.Reconcile(context.Background(), reconcile.Request{})
+	log := funcr.New(func(_, args string) { e.logs = append(e.logs, args) }, funcr.Options{})
+	res, err := e.r.Reconcile(logf.IntoContext(context.Background(), log), reconcile.Request{})
 	// On errors controller-runtime retries with backoff instead.
 	if err == nil && (res.RequeueAfter != e.r.requeue().RequeueAfter || res.RequeueAfter == 0) {
 		t.Errorf("RequeueAfter = %v", res.RequeueAfter)
 	}
 	return err
+}
+
+// takeLogs returns the info logs since the last call that contain all of the
+// given substrings, and clears the logs.
+func (e *env) takeLogs(subs ...string) []string {
+	var out []string
+	for _, l := range e.logs {
+		if !slices.ContainsFunc(subs, func(s string) bool { return !strings.Contains(l, s) }) {
+			out = append(out, l)
+		}
+	}
+	e.logs = nil
+	return out
+}
+
+func (e *env) setActiveNode(t *testing.T, active string) {
+	t.Helper()
+	egw := &v1alpha1.EgressGatewayHA{}
+	if err := e.c.Get(context.Background(), client.ObjectKey{Name: v1alpha1.SingletonName}, egw); err != nil {
+		t.Fatal(err)
+	}
+	egw.Spec.ActiveNode = active
+	if err := e.c.Update(context.Background(), egw); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (e *env) syncedAnnotation(t *testing.T) string {
@@ -472,5 +502,82 @@ func TestCleanupOnExit(t *testing.T) {
 				t.Errorf("released = %v, want %v", released, tc.release)
 			}
 		})
+	}
+}
+
+func TestRoleLogs(t *testing.T) {
+	e := newEnv(t, nil, egwha("node2"), policy("a", "172.18.0.200", true))
+	steps := []struct {
+		name   string
+		active string
+		want   [][]string
+	}{
+		{"first sync as standby", "node2", [][]string{
+			{`"msg"="synced with the API server"`, `"role"="standby"`, `"activeNode"="node2"`},
+		}},
+		{"steady standby", "node2", nil},
+		{"active node moves to another node", "node3", [][]string{
+			{`"msg"="active node changed"`, `"role"="standby"`, `"activeNode"="node3"`, `"previousActiveNode"="node2"`},
+		}},
+		{"becomes active", node, [][]string{
+			{`"msg"="role changed"`, `"role"="active"`, `"previousRole"="standby"`},
+			{`"msg"="added egress IP"`},
+			{`"msg"="egress IPs in effect"`, `"interface"="eth0"`, `"egressIPs"=["172.18.0.200"]`},
+			{`"msg"="GatewayReady changed"`},
+		}},
+		{"steady active", node, nil},
+		{"no active node elected", "", [][]string{
+			{`"msg"="role changed"`, `"role"="standby"`, `"activeNode"=""`, `"previousRole"="active"`},
+			{`"msg"="no active node elected yet, acting as standby"`},
+			{`"msg"="removed egress IP"`},
+		}},
+	}
+	for _, s := range steps {
+		e.setActiveNode(t, s.active)
+		if err := e.reconcile(t); err != nil {
+			t.Fatal(err)
+		}
+		logs := e.logs
+		if len(logs) != len(s.want) {
+			t.Fatalf("%s: logs = %q", s.name, logs)
+		}
+		for i, subs := range s.want {
+			e.logs = logs[i : i+1]
+			if len(e.takeLogs(subs...)) != 1 {
+				t.Errorf("%s: log %d = %q, want %q", s.name, i, logs[i], subs)
+			}
+		}
+		e.logs = nil
+	}
+}
+
+// After a restart the egress IPs and the status are kept, so nothing changes,
+// but the role and the egress IPs in effect are still logged once.
+func TestActiveNodeLogsAfterRestart(t *testing.T) {
+	e := newEnv(t, nil, egwha(node), policy("a", "172.18.0.200", true), policy("b", "172.18.0.201", true))
+	if err := e.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	e.r = &Reconciler{Client: e.c, Ops: e.ops, Status: e.status, Now: e.r.Now, Config: e.r.Config}
+	e.logs = nil
+	if err := e.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	if e.status.applies != 1 {
+		t.Errorf("status applied %d times, want 1", e.status.applies)
+	}
+	logs := e.logs
+	for _, subs := range [][]string{
+		{`"msg"="synced with the API server"`, `"role"="active"`, `"activeNode"="node1"`},
+		{`"msg"="egress IPs in effect"`, `"egressIPs"=["172.18.0.200" "172.18.0.201"]`, `"reason"="EgressIPsConfigured"`},
+		{`"msg"="GatewayReady unchanged since last run"`, `"status"="True"`},
+	} {
+		e.logs = logs
+		if len(e.takeLogs(subs...)) != 1 {
+			t.Errorf("missing log %q in %q", subs, logs)
+		}
+	}
+	if len(logs) != 3 {
+		t.Errorf("logs = %q", logs)
 	}
 }
