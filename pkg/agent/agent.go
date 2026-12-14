@@ -17,6 +17,7 @@ import (
 	"time"
 
 	ciliumv2 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2"
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -85,7 +86,21 @@ type Reconciler struct {
 	lastGARP time.Time
 	// detected is the last auto-detected interface, used to log changes.
 	detected string
+
+	// The fields below remember what was last logged, so that info logs are
+	// only written when the state changes, including once after start.
+	role       string
+	activeNode string
+	// inEffect is the interface and egress IPs in effect on the active node,
+	// empty when not known yet or when the node is a standby.
+	inEffect      string
+	gatewayLogged bool
 }
+
+const (
+	roleActive  = "active"
+	roleStandby = "standby"
+)
 
 func (r *Reconciler) now() time.Time {
 	if r.Now != nil {
@@ -159,6 +174,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.R
 		return ctrl.Result{}, err
 	}
 	r.synced.Store(true)
+	r.logRole(log, egw.Spec.ActiveNode)
 
 	if egw.Spec.ActiveNode != r.Config.NodeName {
 		log.V(1).Info("not the active node, releasing egress IPs", "activeNode", egw.Spec.ActiveNode)
@@ -177,6 +193,50 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.R
 	err = r.configure(ctx, egw, desired, allowed)
 	r.updateIPMetric()
 	return r.result(err)
+}
+
+// logRole logs the role of this node after the first sync and whenever the
+// role or the active node changes.
+func (r *Reconciler) logRole(log logr.Logger, activeNode string) {
+	role := roleStandby
+	if activeNode == r.Config.NodeName {
+		role = roleActive
+	}
+	first := r.role == ""
+	if !first && role == r.role && activeNode == r.activeNode {
+		return
+	}
+	kv := []any{"node", r.Config.NodeName, "role", role, "activeNode", activeNode}
+	switch {
+	case first:
+		log.Info("synced with the API server", kv...)
+	case role != r.role:
+		log.Info("role changed", append(kv, "previousRole", r.role)...)
+	default:
+		log.Info("active node changed", append(kv, "previousActiveNode", r.activeNode)...)
+	}
+	if activeNode == "" {
+		log.Info("no active node elected yet, acting as standby")
+	}
+	if role != roleActive {
+		r.inEffect, r.gatewayLogged = "", false
+	}
+	r.role, r.activeNode = role, activeNode
+}
+
+// logInEffect logs the interface and egress IPs in effect on the active node
+// when they change, including the first time after start.
+func (r *Reconciler) logInEffect(log logr.Logger, iface, ifaceDesc string, ips []netip.Addr, reason string) {
+	strs := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		strs = append(strs, ip.String())
+	}
+	key := iface + "/" + strings.Join(strs, ",")
+	if key == r.inEffect {
+		return
+	}
+	r.inEffect = key
+	log.Info("egress IPs in effect", "interface", ifaceDesc, "egressIPs", strs, "reason", reason)
 }
 
 // desiredIPs returns the sorted, deduplicated egress IPs of managed policies
@@ -361,6 +421,7 @@ func (r *Reconciler) configure(ctx context.Context, egw *v1alpha1.EgressGatewayH
 		cond = r.condition(egw, metav1.ConditionTrue, v1alpha1.ReasonEgressIPsConfigured,
 			fmt.Sprintf("%d egress IP(s) configured on %s of %s", len(configured), ifaceDesc, r.Config.NodeName))
 	}
+	r.logInEffect(log, iface, ifaceDesc, configured, cond.Reason)
 	ready := len(conflicts) == 0 && len(failures) == 0
 	errs = append(errs, r.writeStatus(ctx, egw, configured, ready, cond))
 	return errors.Join(errs...)
@@ -388,13 +449,19 @@ func (r *Reconciler) writeStatus(ctx context.Context, egw *v1alpha1.EgressGatewa
 		active.EgressIPs = append(active.EgressIPs, ip.String())
 	}
 	old := meta.FindStatusCondition(egw.Status.Conditions, cond.Type)
-	if old != nil && old.Status == cond.Status && old.Reason == cond.Reason && old.Message == cond.Message &&
-		old.ObservedGeneration == cond.ObservedGeneration && activeEqual(egw.Status.ActiveNode, active) {
-		return nil
-	}
-	if old == nil || old.Status != cond.Status || old.Reason != cond.Reason || old.Message != cond.Message {
-		logf.FromContext(ctx).Info("GatewayReady changed", "status", cond.Status, "reason", cond.Reason,
+	changed := old == nil || old.Status != cond.Status || old.Reason != cond.Reason || old.Message != cond.Message
+	if changed || !r.gatewayLogged {
+		msg := "GatewayReady changed"
+		if !changed {
+			// Logged once after start, as the status is usually unchanged after a restart.
+			msg = "GatewayReady unchanged since last run"
+		}
+		logf.FromContext(ctx).Info(msg, "status", cond.Status, "reason", cond.Reason,
 			"message", cond.Message, "egressIPs", active.EgressIPs)
+		r.gatewayLogged = true
+	}
+	if !changed && old.ObservedGeneration == cond.ObservedGeneration && activeEqual(egw.Status.ActiveNode, active) {
+		return nil
 	}
 	return r.Status.Apply(ctx, active, cond)
 }
