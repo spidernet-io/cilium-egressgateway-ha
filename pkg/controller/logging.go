@@ -3,7 +3,12 @@
 
 package controller
 
-import "github.com/spidernet-io/cilium-egressgateway-ha/api/v1alpha1"
+import (
+	"fmt"
+	"strings"
+
+	"github.com/spidernet-io/cilium-egressgateway-ha/api/v1alpha1"
+)
 
 // nodeLogState is the per-node state compared between reconciles to log changes.
 type nodeLogState struct {
@@ -18,9 +23,11 @@ type nodeLogState struct {
 // logNodeChanges logs at INFO when a node joins or leaves the egress nodes,
 // its Ready status changes, or its TCP probe starts failing, reaches the
 // failure threshold or recovers. Each probe failure and availability changes
-// are logged at DEBUG.
+// are logged at DEBUG. The egress nodes found by the first reconcile are not
+// logged one by one, logSummary lists them.
 func (st *state) logNodeChanges() {
-	if st.r.seen == nil {
+	first := st.r.seen == nil
+	if first {
 		st.r.seen = map[string]nodeLogState{}
 	}
 	names := map[string]bool{}
@@ -52,8 +59,8 @@ func (st *state) logNodeChanges() {
 		switch {
 		case !n.exists && had && prev.egressNode:
 			log.Info("egress node removed: node not found")
-		case cur.egressNode && (!had || !prev.egressNode):
-			log.Info("node is an egress node", "ready", cur.ready)
+		case cur.egressNode && !first && (!had || !prev.egressNode):
+			log.Info("egress node added", "ready", cur.ready)
 		case !cur.egressNode && had && prev.egressNode:
 			log.Info("node is no longer an egress node")
 		}
@@ -90,18 +97,35 @@ func (st *state) logNodeChanges() {
 	}
 }
 
-// logSummary logs the decision of this reconcile at DEBUG.
+// logSummary logs the active node and the availability of each egress node at
+// INFO after the first reconcile of this replica and whenever they change, and
+// the decision of every reconcile at DEBUG.
 func (st *state) logSummary() {
-	if !st.log.V(1).Enabled() {
-		return
-	}
-	nodes := map[string]string{}
-	for _, name := range st.snap.egressNodeNames() {
+	names := st.snap.egressNodeNames()
+	nodes := make(map[string]string, len(names))
+	key := []string{st.egw.Spec.ActiveNode}
+	for _, name := range names {
 		why := st.snap.unavailable(name)
 		if why == "" {
 			why = "available"
 		}
 		nodes[name] = why
+		key = append(key, fmt.Sprintf("%s=%s", name, why))
+	}
+	if k := strings.Join(key, ";"); k != st.r.lastState {
+		msg := "egress gateway state"
+		if st.r.lastState == "" {
+			msg = "egress gateway state after start"
+		}
+		st.r.lastState = k
+		active := st.egw.Spec.ActiveNode
+		if active == "" {
+			active = "<none>"
+		}
+		st.log.Info(msg, "activeNode", active, "egressNodes", nodes)
+	}
+	if !st.log.V(1).Enabled() {
+		return
 	}
 	kv := []any{"activeNode", st.egw.Spec.ActiveNode, "labelled", st.snap.labelled(), "egressNodes", nodes}
 	if st.sw != nil {

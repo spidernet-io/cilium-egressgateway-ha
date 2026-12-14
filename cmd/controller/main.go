@@ -186,6 +186,22 @@ func main() {
 	if err := mgr.AddReadyzCheck("readyz", readyCheck); err != nil {
 		fail(err, "unable to add ready check")
 	}
+	if leaderElect {
+		pod, err := os.Hostname()
+		if err != nil {
+			fail(err, "unable to get the pod name")
+		}
+		if err := mgr.Add(&controller.LeaderLogger{
+			Reader:   mgr.GetAPIReader(),
+			Log:      ctrl.Log.WithName("leader-election"),
+			Lease:    client.ObjectKey{Namespace: leaderElectionNS, Name: leaderElecID},
+			Identity: pod,
+			Elected:  mgr.Elected(),
+			Interval: 30 * time.Second,
+		}); err != nil {
+			fail(err, "unable to add the leader logger")
+		}
+	}
 
 	log.Info("starting controller", "activeNodeLabel", cfg.ActiveLabel.String())
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {

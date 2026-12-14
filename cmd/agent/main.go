@@ -14,6 +14,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
@@ -64,6 +65,7 @@ func main() {
 	metrics.RegisterAgent()
 	r := &agent.Reconciler{
 		Client: mgr.GetClient(),
+		Reader: mgr.GetAPIReader(),
 		Ops:    netops.New(),
 		Status: &agent.ClientStatusWriter{Client: mgr.GetClient()},
 		Config: cfg,
@@ -88,7 +90,7 @@ func main() {
 
 	// Egress IPs are kept on exit so that upgrades do not affect traffic,
 	// unless this node is no longer an egress node nor the active node.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(logf.IntoContext(context.Background(), log), 5*time.Second)
 	defer cancel()
 	if err := r.CleanupOnExit(ctx, mgr.GetAPIReader()); err != nil {
 		log.Error(err, "cleanup on exit failed, egress IPs are kept")

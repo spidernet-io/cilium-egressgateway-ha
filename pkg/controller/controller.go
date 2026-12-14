@@ -102,6 +102,8 @@ type Reconciler struct {
 	notReady map[string]bool
 	// seen is the node state logged by the last reconcile, to log only changes.
 	seen map[string]nodeLogState
+	// lastState is the active node and egress node availability last logged at INFO.
+	lastState string
 }
 
 // Notify triggers a reconcile, e.g. when a probe result changes.
@@ -353,7 +355,7 @@ func (st *state) steady(ctx context.Context) error {
 		if !sw.StartTime.IsZero() {
 			metrics.SwitchDuration.WithLabelValues(sw.Reason).Observe(now.Sub(sw.StartTime.Time).Seconds())
 		}
-		metrics.LastSwitchTimestamp.Set(float64(now.UnixNano()) / 1e9)
+		metrics.LastSwitchTimestamp.WithLabelValues().Set(float64(now.UnixNano()) / 1e9)
 	} else if c, ok := st.conds.get(v1alpha1.ConditionActiveNodeElected); !ok || c.Status != metav1.ConditionTrue {
 		reason := v1alpha1.ReasonInitial
 		if ok {
