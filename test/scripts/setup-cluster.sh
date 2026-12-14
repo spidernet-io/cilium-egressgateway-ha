@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 Authors of spidernet-io
+# SPDX-License-Identifier: Apache-2.0
+
 # Creates the kind cluster on its own docker network and installs Cilium with
 # the egress gateway enabled. Cilium defaults to the latest chart version;
 # set CILIUM_VERSION to pin one.

@@ -1,0 +1,14 @@
+header:
+  license:
+    spdx-id: Apache-2.0
+    copyright-owner: Authors of spidernet-io
+    content: |
+      Copyright 2026 Authors of spidernet-io
+      SPDX-License-Identifier: Apache-2.0
+    pattern: |
+      Copyright \d{4} Authors of spidernet-io
+      SPDX-License-Identifier: Apache-2.0
+  paths:
+    - '**/*.go'
+    - '**/*.sh'
+  comment: on-failure

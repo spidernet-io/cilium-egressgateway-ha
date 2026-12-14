@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 Authors of spidernet-io
+# SPDX-License-Identifier: Apache-2.0
+
 # Collects debugging information into OUTPUT_DIR after a failed run.
 set -uo pipefail
 
