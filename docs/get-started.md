@@ -61,12 +61,7 @@ node/egw-e2e-worker2 labeled
 
 ## 3. 安装
 
-添加 Helm 仓库：
-
-```bash
-helm repo add egressgateway-ha https://spidernet-io.github.io/cilium-egressgateway-ha
-helm repo update egressgateway-ha
-```
+chart 以 OCI 格式发布在 `oci://ghcr.io/spidernet-io/charts/cilium-egressgateway-ha`，不需要添加 Helm 仓库。可用的版本见 [Releases](https://github.com/spidernet-io/cilium-egressgateway-ha/releases)。
 
 准备 values 文件 `my-values.yaml`：
 
@@ -77,10 +72,10 @@ egressGatewayHA:
   - 172.21.255.195-172.21.255.205
 ```
 
-安装最新版本的 chart：
+安装最新版本的 chart（需要 Helm v3.8 或更高版本；指定版本时加上 `--version <版本>`）：
 
 ```console
-$ helm install egwha egressgateway-ha/cilium-egressgateway-ha -n kube-system -f my-values.yaml --wait
+$ helm install egwha oci://ghcr.io/spidernet-io/charts/cilium-egressgateway-ha -n kube-system -f my-values.yaml --wait
 NAME: egwha
 LAST DEPLOYED: Wed Nov 25 10:57:44 2026
 NAMESPACE: kube-system
@@ -92,7 +87,7 @@ cilium-egressgateway-ha is installed in kube-system.
 ...
 ```
 
-完整配置可以用 `helm show values egressgateway-ha/cilium-egressgateway-ha` 查看。几个常用的配置：
+完整配置可以用 `helm show values oci://ghcr.io/spidernet-io/charts/cilium-egressgateway-ha` 查看。几个常用的配置：
 
 | 配置 | 默认值 | 说明 |
 |---|---|---|
