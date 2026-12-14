@@ -1,3 +1,6 @@
+// Copyright 2026 Authors of spidernet-io
+// SPDX-License-Identifier: Apache-2.0
+
 // Package metrics defines the Prometheus metrics of the controller and the
 // agent. They are registered in the controller-runtime registry and served on
 // the manager metrics endpoint.

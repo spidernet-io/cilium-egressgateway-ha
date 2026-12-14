@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 Authors of spidernet-io
+# SPDX-License-Identifier: Apache-2.0
+
 # Loads the controller and agent images into kind and installs the chart.
 set -euo pipefail
 

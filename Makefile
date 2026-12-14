@@ -22,7 +22,7 @@ all: generate build test
 
 .PHONY: generate
 generate:
-	$(CONTROLLER_GEN) object paths=./api/...
+	$(CONTROLLER_GEN) object:headerFile=hack/boilerplate.go.txt paths=./api/...
 	$(CONTROLLER_GEN) crd paths=./api/... output:crd:dir=$(CHART)/crds
 
 .PHONY: build
@@ -54,6 +54,12 @@ test:
 .PHONY: lint-chart
 lint-chart:
 	$(HELM) lint $(CHART) --set global.egressNodeSelector.matchLabels.a=b --set 'egressGatewayHA.egressIPs={192.0.2.1}'
+
+# Checks the license header of Go and shell files; run with LICENSE_MODE=fix to add missing headers.
+LICENSE_MODE ?= check
+.PHONY: lint-license
+lint-license:
+	docker run --rm -v $(CURDIR):/github/workspace -w /github/workspace apache/skywalking-eyes:0.9.0 header $(LICENSE_MODE)
 
 export E2E_KIND_CLUSTER E2E_KUBECONFIG E2E_ENV_FILE
 

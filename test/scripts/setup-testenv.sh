@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 Authors of spidernet-io
+# SPDX-License-Identifier: Apache-2.0
+
 # Prepares the test environment on the kind cluster: egress node labels, the
 # external target container and the client pod. Writes the variables used by
 # the tests and the install script to E2E_ENV_FILE.

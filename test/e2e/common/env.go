@@ -1,3 +1,6 @@
+// Copyright 2026 Authors of spidernet-io
+// SPDX-License-Identifier: Apache-2.0
+
 //go:build e2e
 
 // Package common holds the environment and helpers shared by the e2e suites.
