@@ -56,6 +56,8 @@ type switchRecord struct {
 	To      string `json:"to"`
 	Reason  string `json:"reason"`
 	Message string `json:"message,omitempty"`
+	// StartTime is when the switch started; zero in records written by older versions.
+	StartTime metav1.MicroTime `json:"startTime,omitzero"`
 }
 
 type Config struct {
@@ -283,7 +285,7 @@ func (st *state) run(ctx context.Context) error {
 		if why := st.snap.unavailable(active); why != "" {
 			return st.rejectTarget(ctx, from, active, why)
 		}
-		sw := &switchRecord{From: from, To: active, Reason: v1alpha1.ReasonManual}
+		sw := &switchRecord{From: from, To: active, Reason: v1alpha1.ReasonManual, StartTime: metav1.NewMicroTime(st.r.now())}
 		if err := st.setActive(ctx, active, sw); err != nil {
 			return err
 		}
@@ -343,9 +345,15 @@ func (st *state) steady(ctx context.Context) error {
 		st.conds.set(v1alpha1.ConditionSwitching, metav1.ConditionFalse, v1alpha1.ReasonCompleted,
 			fmt.Sprintf("switched %s -> %s", orNone(st.sw.From), active))
 		st.event(corev1.EventTypeNormal, "SwitchCompleted", msg)
+		sw := st.sw
 		if err := st.setActive(ctx, active, nil); err != nil {
 			return err
 		}
+		now := st.r.now()
+		if !sw.StartTime.IsZero() {
+			metrics.SwitchDuration.WithLabelValues(sw.Reason).Observe(now.Sub(sw.StartTime.Time).Seconds())
+		}
+		metrics.LastSwitchTimestamp.Set(float64(now.UnixNano()) / 1e9)
 	} else if c, ok := st.conds.get(v1alpha1.ConditionActiveNodeElected); !ok || c.Status != metav1.ConditionTrue {
 		reason := v1alpha1.ReasonInitial
 		if ok {
@@ -382,7 +390,7 @@ func switchVerb(reason string) string {
 
 // start begins phase 1 of a switch to node to.
 func (st *state) start(ctx context.Context, from, to, reason, msg string) error {
-	sw := &switchRecord{From: from, To: to, Reason: reason, Message: msg}
+	sw := &switchRecord{From: from, To: to, Reason: reason, Message: msg, StartTime: metav1.NewMicroTime(st.r.now())}
 	if err := st.setActive(ctx, to, sw); err != nil {
 		return err
 	}
@@ -454,7 +462,7 @@ func (st *state) setActive(ctx context.Context, node string, sw *switchRecord) e
 	if node != "" {
 		activeNode = node
 	}
-	if st.egw.Spec.ActiveNode == node && ((sw == nil && st.sw == nil) || (sw != nil && st.sw != nil && *sw == *st.sw)) {
+	if st.egw.Spec.ActiveNode == node && ((sw == nil && st.sw == nil) || (sw != nil && st.sw != nil && equality.Semantic.DeepEqual(*sw, *st.sw))) {
 		return nil
 	}
 	patch, err := json.Marshal(map[string]any{

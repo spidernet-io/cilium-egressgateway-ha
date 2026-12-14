@@ -16,7 +16,9 @@ import (
 	slimv1 "github.com/cilium/cilium/pkg/k8s/slim/k8s/apis/meta/v1"
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -169,6 +171,16 @@ func (e *env) egw() *v1alpha1.EgressGatewayHA {
 		e.t.Fatal(err)
 	}
 	return egw
+}
+
+// histogram returns the sample count and sum of a histogram series.
+func histogram(t *testing.T, o prometheus.Observer) (uint64, float64) {
+	t.Helper()
+	m := &dto.Metric{}
+	if err := o.(prometheus.Metric).Write(m); err != nil {
+		t.Fatal(err)
+	}
+	return m.GetHistogram().GetSampleCount(), m.GetHistogram().GetSampleSum()
 }
 
 func (e *env) switchRecord() *switchRecord {
@@ -358,7 +370,7 @@ func TestInitialElection(t *testing.T) {
 	e.reconcile()
 	e.expect("n2", "")
 	if sw := e.switchRecord(); sw == nil || *sw != (switchRecord{To: "n2", Reason: v1alpha1.ReasonInitial,
-		Message: "n2 selected as the initial active node"}) {
+		Message: "n2 selected as the initial active node", StartTime: sw.StartTime}) || !sw.StartTime.Equal(ptr.To(metav1.NewMicroTime(e.r.now()))) {
 		t.Fatalf("switch record = %+v", sw)
 	}
 	e.expectCond(v1alpha1.ConditionSwitching, metav1.ConditionTrue, v1alpha1.ReasonWaitingForGateway, "switching <none> -> n2: waiting for egress IPs on n2")
@@ -373,11 +385,20 @@ func TestInitialElection(t *testing.T) {
 	e.expect("n2", "")
 
 	// Phase 2 once the agent on n2 is ready.
+	countBefore, sumBefore := histogram(t, metrics.SwitchDuration.WithLabelValues(v1alpha1.ReasonInitial))
+	start := e.r.now()
+	e.r.Now = func() time.Time { return start.Add(3500 * time.Millisecond) }
 	e.agentReports("n2", true, v1alpha1.ReasonEgressIPsConfigured, "1 egress IP(s) configured")
 	e.reconcile()
 	e.expect("n2", "n2")
 	if e.switchRecord() != nil {
 		t.Error("switch annotation not removed after completion")
+	}
+	if count, sum := histogram(t, metrics.SwitchDuration.WithLabelValues(v1alpha1.ReasonInitial)); count-countBefore != 1 || sum-sumBefore != 3.5 {
+		t.Errorf("switch_duration_seconds{Initial}: count +%d, sum +%v, want +1, +3.5", count-countBefore, sum-sumBefore)
+	}
+	if got := testutil.ToFloat64(metrics.LastSwitchTimestamp); got != 1_700_000_003.5 {
+		t.Errorf("last_switch_timestamp_seconds = %v", got)
 	}
 	e.expectCond(v1alpha1.ConditionActiveNodeElected, metav1.ConditionTrue, v1alpha1.ReasonInitial, "n2 became active node: n2 selected")
 	e.expectCond(v1alpha1.ConditionSwitching, metav1.ConditionFalse, v1alpha1.ReasonCompleted, "switched <none> -> n2")
@@ -708,6 +729,9 @@ func TestProbeTargetsAndEgressNodesStatus(t *testing.T) {
 	if e.status.applies != applies {
 		t.Error("status written although no egress node changed")
 	}
+	if got := testutil.ToFloat64(metrics.EgressNodeProbeConsecutiveFailures.WithLabelValues("n2")); got != 5 {
+		t.Errorf("egress_node_probe_consecutive_failures{n2} = %v, want 5", got)
+	}
 	expectNodes(v1alpha1.EgressNodeStatus{Name: "n1", Reachable: true, LastTransitionTime: at(0)}, failed)
 
 	// After a controller restart the probes have no result yet: the recorded
@@ -847,6 +871,27 @@ func TestUnprobedActiveKeepsReachableCondition(t *testing.T) {
 	if e.status.applies != applies+1 {
 		// Only status.egressNodes changes (both unprobed, so unreachable).
 		t.Fatalf("applies = %d, want %d", e.status.applies, applies+1)
+	}
+}
+
+func TestSwitchRecordWithoutStartTime(t *testing.T) {
+	// A switch started by an older version has no startTime: no duration is observed.
+	egw := newEGWHA("n2")
+	egw.Annotations = map[string]string{SwitchAnnotation: `{"from":"n1","to":"n2","reason":"Failover"}`}
+	e := newEnv(t, egw, healthy("n1"), healthy("n2"))
+	e.labelNode("n2")
+	e.agentReports("n2", true, v1alpha1.ReasonEgressIPsConfigured, "configured")
+	countBefore, _ := histogram(t, metrics.SwitchDuration.WithLabelValues(v1alpha1.ReasonFailover))
+	e.reconcile()
+	e.expect("n2", "n2")
+	if e.switchRecord() != nil {
+		t.Error("switch annotation not removed after completion")
+	}
+	if count, _ := histogram(t, metrics.SwitchDuration.WithLabelValues(v1alpha1.ReasonFailover)); count != countBefore {
+		t.Errorf("switch_duration_seconds{Failover} observed %d samples, want none", count-countBefore)
+	}
+	if got := testutil.ToFloat64(metrics.LastSwitchTimestamp); got != 1_700_000_000 {
+		t.Errorf("last_switch_timestamp_seconds = %v", got)
 	}
 }
 

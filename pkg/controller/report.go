@@ -67,11 +67,13 @@ func (st *state) updateMetrics() {
 	}
 
 	metrics.EgressNodeReachable.Reset()
+	metrics.EgressNodeProbeConsecutiveFailures.Reset()
 	metrics.EgressNodeAvailable.Reset()
 	for _, name := range st.snap.egressNodeNames() {
 		if st.snap.probe != nil {
 			r, _ := st.snap.probe(name)
 			metrics.EgressNodeReachable.WithLabelValues(name).Set(metrics.Bool(r.Reachable()))
+			metrics.EgressNodeProbeConsecutiveFailures.WithLabelValues(name).Set(float64(r.ConsecutiveFailures))
 		}
 		metrics.EgressNodeAvailable.WithLabelValues(name).Set(metrics.Bool(st.snap.unavailable(name) == ""))
 	}

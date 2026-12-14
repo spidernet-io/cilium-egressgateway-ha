@@ -43,7 +43,7 @@ $ curl -s localhost:9791/metrics | grep ^egressgateway_ha
 egressgateway_ha_agent_egress_ip{interface="eth0",ip="172.21.255.195"} 1
 ```
 
-counter 类型的 metric（`switches_total`、`agent_dad_conflicts_total`）在第一次计数之前不会出现，上面的输出中就没有它们。进程重启后 counter 从 0 开始，查询时请用 `increase()` 或 `rate()`。
+counter 和 histogram 类型的 metric（`switches_total`、`switch_duration_seconds`、`egress_node_probe_duration_seconds`、`agent_*_total`）在第一次计数之前不会出现，上面的输出中就没有它们；`last_switch_timestamp_seconds` 在 controller 启动后第一次切换完成之前也不会出现。进程重启后 counter 从 0 开始，查询时请用 `increase()` 或 `rate()`。
 
 ## 2. controller metrics
 
@@ -51,8 +51,12 @@ counter 类型的 metric（`switches_total`、`agent_dad_conflicts_total`）在�
 |---|---|---|---|
 | `egressgateway_ha_active_node` | gauge | `node` | 当前主网关（`spec.activeNode`）为 1。没有主网关时没有数据 |
 | `egressgateway_ha_switches_total` | counter | `reason` | 开始的切换次数。reason 为 `Initial`（初次选主）、`Failover`（故障切换）、`Manual`（手动切换）、`EgressNodeRemoved`（主网关不再是出口节点） |
+| `egressgateway_ha_switch_duration_seconds` | histogram | `reason` | 从开始切换（`SwitchStarted`）到切换完成（`SwitchCompleted`）的耗时，包括等待新主网关配置出口 IP 和迁移 active label。开始时间记录在 switch annotation 中，controller 重启或换主后仍能算出耗时。不包括发现故障所用的时间（探测间隔 × 失败阈值） |
+| `egressgateway_ha_last_switch_timestamp_seconds` | gauge | 无 | 最近一次切换完成的 Unix 时间（秒）。controller 启动后第一次切换完成之前没有数据 |
 | `egressgateway_ha_condition` | gauge | `type`、`status`、`reason` | `EgressGatewayHA` 每个 condition 当前的 status 和 reason 为 1，每个 type 只有一条数据。和 `kubectl get egressgatewayha default -o yaml` 中的 conditions 一致 |
 | `egressgateway_ha_egress_node_reachable` | gauge | `node` | 出口节点最近一次 TCP 探测成功为 1，失败为 0。关闭 `controller.egressNodeProbe.enabled` 时没有数据 |
+| `egressgateway_ha_egress_node_probe_consecutive_failures` | gauge | `node` | 出口节点 TCP 探测连续失败的次数，探测成功后归零。达到 `controller.egressNodeProbe.failureThreshold` 时节点被判定为故障，可以用它观察节点离阈值还差多少。关闭探测时没有数据 |
+| `egressgateway_ha_egress_node_probe_duration_seconds` | histogram | `node` | 出口节点成功的 TCP 探测耗时，用于判断 controller 到出口节点的网络质量。失败的探测不计入。关闭探测时没有数据 |
 | `egressgateway_ha_egress_node_available` | gauge | `node` | 出口节点可以成为主网关为 1。需要同时满足：TCP 探测成功、Node Ready、有 CiliumNode、cilium-agent Ready（`controller.ciliumAgentCheck.enabled` 时）、agent Pod Ready |
 | `egressgateway_ha_active_node_component_ready` | gauge | `component` | 主网关上的组件就绪为 1。component 为 `agent` 和 `cilium-agent`（`controller.ciliumAgentCheck.enabled` 时）。组件未就绪不会触发切换，只用于告警 |
 
@@ -72,8 +76,25 @@ counter 类型的 metric（`switches_total`、`agent_dad_conflicts_total`）在�
 |---|---|---|---|
 | `egressgateway_ha_agent_egress_ip` | gauge | `interface`、`ip` | 本节点网卡上由本项目管理的出口 IP，每个 IP 一条，值为 1。正常情况下只有主网关有数据 |
 | `egressgateway_ha_agent_dad_conflicts_total` | counter | `ip` | 添加出口 IP 前做重复地址检测，发现其他设备已经在使用这个 IP 的次数 |
+| `egressgateway_ha_agent_ip_operation_errors_total` | counter | `op` | 出口 IP 操作失败的次数。op 为 `add`（添加到网卡）、`del`（从网卡删除）、`detect`（重复地址检测本身出错，不包括发现冲突） |
+| `egressgateway_ha_agent_garp_failures_total` | counter | 无 | 免费 ARP（GARP）发送失败的次数，包括添加出口 IP 后的通告和周期性通告。发送失败时上游设备可能仍把出口 IP 指向旧节点 |
 
-## 4. 告警规则示例
+## 4. controller-runtime 自带的 metrics
+
+controller 和 agent 基于 controller-runtime，同一个端口上还有它自带的 metrics，常用的有：
+
+| metric | 含义 |
+|---|---|
+| `controller_runtime_reconcile_total{controller,result}` | reconcile 次数，result 为 `success`、`error`、`requeue`、`requeue_after` |
+| `controller_runtime_reconcile_errors_total{controller}` | reconcile 返回错误的次数，例如访问 API server 失败、配置出口 IP 失败 |
+| `controller_runtime_reconcile_time_seconds{controller}` | reconcile 耗时 |
+| `workqueue_depth{name}` | 工作队列中等待处理的数量 |
+| `leader_election_master_status{name}` | controller 当前实例是否持有 Lease，1 表示工作实例 |
+| `rest_client_requests_total{code,method,host}` | 访问 API server 的请求数，按返回码统计 |
+
+此外还有 Go 运行时和进程的 metrics（`go_*`、`process_*`）。
+
+## 5. 告警规则示例
 
 ```yaml
 groups:
@@ -118,6 +139,41 @@ groups:
     for: 5m
     annotations:
       summary: "{{ $labels.component }} on the active node is not ready"
+
+  # 切换耗时过长，阈值按实际环境调整
+  - alert: EgressGatewayHASlowSwitch
+    expr: |
+      histogram_quantile(0.9, sum by (le) (rate(egressgateway_ha_switch_duration_seconds_bucket[1h]))) > 30
+    annotations:
+      summary: "90% of switches in the last hour took more than 30s"
+
+  # 出口节点探测开始失败，但还没达到失败阈值
+  - alert: EgressGatewayHAEgressNodeProbeFailing
+    expr: egressgateway_ha_egress_node_probe_consecutive_failures > 0
+    for: 2m
+    annotations:
+      summary: "TCP probes to egress node {{ $labels.node }} keep failing"
+
+  # agent 增删出口 IP 失败
+  - alert: EgressGatewayHAAgentIPOperationErrors
+    expr: increase(egressgateway_ha_agent_ip_operation_errors_total[10m]) > 0
+    annotations:
+      summary: "Egress IP {{ $labels.op }} operations failed on {{ $labels.instance }}"
+
+  # agent 发送免费 ARP 失败，上游设备可能仍把出口 IP 指向旧节点
+  - alert: EgressGatewayHAAgentGARPFailures
+    expr: increase(egressgateway_ha_agent_garp_failures_total[10m]) > 0
+    annotations:
+      summary: "Gratuitous ARP failed on {{ $labels.instance }}"
+
+  # controller 或 agent 的 reconcile 持续出错，例如访问 API server 失败。
+  # job 为 metrics Service 的名字，前缀随 release 名变化
+  - alert: EgressGatewayHAReconcileErrors
+    expr: |
+      rate(controller_runtime_reconcile_errors_total{job=~"egwha-(controller|agent)-metrics"}[5m]) > 0
+    for: 10m
+    annotations:
+      summary: "{{ $labels.job }} reconcile keeps failing"
 ```
 
 切换的历史还可以通过 Event 查看：`kubectl get events --field-selector involvedObject.kind=EgressGatewayHA`。Event 默认保留 1 小时，controller 日志中也有对应的 INFO 记录。
