@@ -77,6 +77,8 @@ type Config struct {
 
 type Reconciler struct {
 	Client client.Client
+	// Reader reads the local Node, which is not cached; defaults to Client.
+	Reader client.Reader
 	Ops    NetOps
 	Status StatusWriter
 	Config Config
@@ -91,16 +93,27 @@ type Reconciler struct {
 	// only written when the state changes, including once after start.
 	role       string
 	activeNode string
-	// inEffect is the interface and egress IPs in effect on the active node,
+	// egressNode is whether the node matches spec.egressNodeSelector, "" when not known yet.
+	egressNode string
+	// inEffect is the interface and egress IP state last logged on the active node,
 	// empty when not known yet or when the node is a standby.
 	inEffect      string
 	gatewayLogged bool
+	// standbyLogged is whether the egress IPs held as a standby were logged.
+	standbyLogged bool
 }
 
 const (
 	roleActive  = "active"
 	roleStandby = "standby"
 )
+
+func (r *Reconciler) reader() client.Reader {
+	if r.Reader != nil {
+		return r.Reader
+	}
+	return r.Client
+}
 
 func (r *Reconciler) now() time.Time {
 	if r.Now != nil {
@@ -174,12 +187,23 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.R
 		return ctrl.Result{}, err
 	}
 	r.synced.Store(true)
-	r.logRole(log, egw.Spec.ActiveNode)
+	egressNode, selector := r.checkEgressNode(ctx, egw)
+	r.logRole(log, egw.Spec.ActiveNode, egressNode)
+	r.logEgressNode(log, egressNode, selector)
 
 	if egw.Spec.ActiveNode != r.Config.NodeName {
 		log.V(1).Info("not the active node, releasing egress IPs", "activeNode", egw.Spec.ActiveNode)
-		err := r.releaseAll(ctx)
+		removed, err := r.releaseAll(ctx)
 		r.updateIPMetric()
+		switch {
+		case len(removed) > 0:
+			log.Info("released egress IPs held by this standby node", "removed", removed)
+		case err == nil && !r.standbyLogged:
+			log.Info("no egress IPs held by this standby node")
+		}
+		if err == nil {
+			r.standbyLogged = true
+		}
 		return r.result(err)
 	}
 
@@ -197,7 +221,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.R
 
 // logRole logs the role of this node after the first sync and whenever the
 // role or the active node changes.
-func (r *Reconciler) logRole(log logr.Logger, activeNode string) {
+func (r *Reconciler) logRole(log logr.Logger, activeNode, egressNode string) {
 	role := roleStandby
 	if activeNode == r.Config.NodeName {
 		role = roleActive
@@ -207,6 +231,9 @@ func (r *Reconciler) logRole(log logr.Logger, activeNode string) {
 		return
 	}
 	kv := []any{"node", r.Config.NodeName, "role", role, "activeNode", activeNode}
+	if egressNode != "" {
+		kv = append(kv, "egressNode", egressNode == "true")
+	}
 	switch {
 	case first:
 		log.Info("synced with the API server", kv...)
@@ -218,25 +245,83 @@ func (r *Reconciler) logRole(log logr.Logger, activeNode string) {
 	if activeNode == "" {
 		log.Info("no active node elected yet, acting as standby")
 	}
-	if role != roleActive {
-		r.inEffect, r.gatewayLogged = "", false
+	if first || role != r.role {
+		r.inEffect, r.gatewayLogged, r.standbyLogged = "", false, false
 	}
 	r.role, r.activeNode = role, activeNode
 }
 
-// logInEffect logs the interface and egress IPs in effect on the active node
-// when they change, including the first time after start.
-func (r *Reconciler) logInEffect(log logr.Logger, iface, ifaceDesc string, ips []netip.Addr, reason string) {
-	strs := make([]string, 0, len(ips))
-	for _, ip := range ips {
-		strs = append(strs, ip.String())
+// checkEgressNode returns whether the local node matches spec.egressNodeSelector
+// ("true" or "false", or the last known value when the node cannot be read) and
+// the selector. Only the controller uses the selector to choose the active
+// node; a node that does not match stays a standby, but the agent keeps running
+// to release egress IPs left on it.
+func (r *Reconciler) checkEgressNode(ctx context.Context, egw *v1alpha1.EgressGatewayHA) (string, string) {
+	sel, err := metav1.LabelSelectorAsSelector(&egw.Spec.EgressNodeSelector)
+	if err != nil {
+		return r.egressNode, ""
 	}
-	key := iface + "/" + strings.Join(strs, ",")
-	if key == r.inEffect {
+	node := &corev1.Node{}
+	if err := r.reader().Get(ctx, client.ObjectKey{Name: r.Config.NodeName}, node); err != nil && !apierrors.IsNotFound(err) {
+		logf.FromContext(ctx).V(1).Info("unable to read the local node", "error", err.Error())
+		return r.egressNode, sel.String()
+	}
+	if node.Name != "" && sel.Matches(labels.Set(node.Labels)) {
+		return "true", sel.String()
+	}
+	return "false", sel.String()
+}
+
+// logEgressNode logs that the local node is not an egress node after the first
+// sync, and whenever it starts or stops matching spec.egressNodeSelector.
+func (r *Reconciler) logEgressNode(log logr.Logger, cur, selector string) {
+	prev := r.egressNode
+	if cur == prev || cur == "" {
+		return
+	}
+	r.egressNode = cur
+	switch {
+	case cur == "false":
+		log.Info("node is not an egress node: its labels do not match spec.egressNodeSelector, "+
+			"it is never chosen as the active node", "node", r.Config.NodeName, "egressNodeSelector", selector)
+	case prev != "":
+		log.Info("node is an egress node now: its labels match spec.egressNodeSelector",
+			"node", r.Config.NodeName, "egressNodeSelector", selector)
+	}
+}
+
+// ipCheck is the result of configuring the egress IPs on the active node.
+type ipCheck struct {
+	desired, alreadyConfigured, added, removed []netip.Addr
+	conflicts, failed                          []string
+}
+
+// logChecked logs the egress IPs checked on the active node when the result
+// changes, including the first time after start.
+func (r *Reconciler) logChecked(log logr.Logger, iface, ifaceDesc string, c ipCheck, configured []netip.Addr, reason string) {
+	key := fmt.Sprintf("%s/%v/%v/%v/%v", iface, c.desired, configured, c.conflicts, c.failed)
+	if key == r.inEffect && len(c.added) == 0 && len(c.removed) == 0 {
 		return
 	}
 	r.inEffect = key
-	log.Info("egress IPs in effect", "interface", ifaceDesc, "egressIPs", strs, "reason", reason)
+	log.Info("egress IPs checked", "interface", ifaceDesc, "desired", addrs(c.desired),
+		"alreadyConfigured", addrs(c.alreadyConfigured), "added", addrs(c.added), "removed", addrs(c.removed),
+		"conflicts", nonNil(c.conflicts), "failed", nonNil(c.failed), "egressIPs", addrs(configured), "reason", reason)
+}
+
+func addrs(ips []netip.Addr) []string {
+	out := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		out = append(out, ip.String())
+	}
+	return out
+}
+
+func nonNil(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
 }
 
 // desiredIPs returns the sorted, deduplicated egress IPs of managed policies
@@ -274,12 +359,14 @@ func (r *Reconciler) updateIPMetric() {
 	}
 }
 
-// releaseAll removes every managed egress IP from every interface.
-func (r *Reconciler) releaseAll(ctx context.Context) error {
+// releaseAll removes every managed egress IP from every interface and returns
+// the removed ones as "interface/ip".
+func (r *Reconciler) releaseAll(ctx context.Context) ([]string, error) {
 	all, err := r.Ops.ListAll()
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var removed []string
 	var errs []error
 	for iface, ips := range all {
 		for _, ip := range ips {
@@ -288,10 +375,12 @@ func (r *Reconciler) releaseAll(ctx context.Context) error {
 				errs = append(errs, err)
 				continue
 			}
-			logf.FromContext(ctx).Info("removed egress IP", "interface", iface, "ip", ip)
+			logf.FromContext(ctx).V(1).Info("removed egress IP", "interface", iface, "ip", ip)
+			removed = append(removed, iface+"/"+ip.String())
 		}
 	}
-	return errors.Join(errs...)
+	slices.Sort(removed)
+	return removed, errors.Join(errs...)
 }
 
 // resolveInterface returns spec.interface, or detects it when empty, trying
@@ -337,6 +426,7 @@ func (r *Reconciler) configure(ctx context.Context, egw *v1alpha1.EgressGatewayH
 	if err != nil {
 		return err
 	}
+	check := ipCheck{desired: desired}
 	var errs []error
 	for name, ips := range all {
 		for _, ip := range ips {
@@ -348,9 +438,11 @@ func (r *Reconciler) configure(ctx context.Context, egw *v1alpha1.EgressGatewayH
 				errs = append(errs, err)
 				continue
 			}
-			log.Info("removed egress IP", "interface", name, "ip", ip)
+			log.V(1).Info("removed egress IP", "interface", name, "ip", ip)
+			check.removed = append(check.removed, ip)
 		}
 	}
+	slices.SortFunc(check.removed, netip.Addr.Compare)
 
 	current, err := r.Ops.List(iface)
 	if errors.Is(err, netops.ErrInterfaceNotFound) {
@@ -368,6 +460,7 @@ func (r *Reconciler) configure(ctx context.Context, egw *v1alpha1.EgressGatewayH
 	for _, ip := range desired {
 		if slices.Contains(current, ip) {
 			configured = append(configured, ip)
+			check.alreadyConfigured = append(check.alreadyConfigured, ip)
 			continue
 		}
 		if err := r.Ops.Detect(ctx, iface, ip); err != nil {
@@ -385,7 +478,8 @@ func (r *Reconciler) configure(ctx context.Context, egw *v1alpha1.EgressGatewayH
 			failures = append(failures, fmt.Sprintf("%s: %v", ip, err))
 			continue
 		}
-		log.Info("added egress IP", "interface", iface, "ip", ip)
+		log.V(1).Info("added egress IP", "interface", iface, "ip", ip)
+		check.added = append(check.added, ip)
 		if err := r.Ops.Announce(iface, ip); err != nil {
 			metrics.AgentGARPFailuresTotal.Inc()
 			log.Error(err, "failed to send gratuitous ARP", "ip", ip)
@@ -427,7 +521,8 @@ func (r *Reconciler) configure(ctx context.Context, egw *v1alpha1.EgressGatewayH
 		cond = r.condition(egw, metav1.ConditionTrue, v1alpha1.ReasonEgressIPsConfigured,
 			fmt.Sprintf("%d egress IP(s) configured on %s of %s", len(configured), ifaceDesc, r.Config.NodeName))
 	}
-	r.logInEffect(log, iface, ifaceDesc, configured, cond.Reason)
+	check.conflicts, check.failed = conflicts, failures
+	r.logChecked(log, iface, ifaceDesc, check, configured, cond.Reason)
 	ready := len(conflicts) == 0 && len(failures) == 0
 	errs = append(errs, r.writeStatus(ctx, egw, configured, ready, cond))
 	return errors.Join(errs...)
@@ -510,7 +605,11 @@ func (r *Reconciler) CleanupOnExit(ctx context.Context, reader client.Reader) er
 	if node.Name != "" && sel.Matches(labels.Set(node.Labels)) {
 		return nil
 	}
-	return r.releaseAll(ctx)
+	removed, err := r.releaseAll(ctx)
+	if len(removed) > 0 {
+		logf.FromContext(ctx).Info("released egress IPs on exit, the node is not an egress node", "removed", removed)
+	}
+	return err
 }
 
 // ClientStatusWriter applies status with Server-Side Apply using FieldManager.

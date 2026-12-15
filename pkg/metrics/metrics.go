@@ -26,10 +26,12 @@ var (
 		Buckets: []float64{0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300},
 	}, []string{"reason"})
 
-	LastSwitchTimestamp = prometheus.NewGauge(prometheus.GaugeOpts{
+	// A vector without labels, so that the metric is absent instead of 0 until
+	// the first switch completes. Set it with WithLabelValues().
+	LastSwitchTimestamp = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: namespace, Name: "last_switch_timestamp_seconds",
 		Help: "Unix time when the last switch completed. Absent until a switch completes after the controller starts.",
-	})
+	}, nil)
 
 	ActiveNode = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: namespace, Name: "active_node",

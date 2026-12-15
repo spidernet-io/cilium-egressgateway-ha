@@ -385,6 +385,10 @@ func TestInitialElection(t *testing.T) {
 	e.expect("n2", "")
 
 	// Phase 2 once the agent on n2 is ready.
+	metrics.LastSwitchTimestamp.Reset()
+	if n := testutil.CollectAndCount(metrics.LastSwitchTimestamp); n != 0 {
+		t.Errorf("last_switch_timestamp_seconds exported %d series before a switch completed, want none", n)
+	}
 	countBefore, sumBefore := histogram(t, metrics.SwitchDuration.WithLabelValues(v1alpha1.ReasonInitial))
 	start := e.r.now()
 	e.r.Now = func() time.Time { return start.Add(3500 * time.Millisecond) }
@@ -397,7 +401,7 @@ func TestInitialElection(t *testing.T) {
 	if count, sum := histogram(t, metrics.SwitchDuration.WithLabelValues(v1alpha1.ReasonInitial)); count-countBefore != 1 || sum-sumBefore != 3.5 {
 		t.Errorf("switch_duration_seconds{Initial}: count +%d, sum +%v, want +1, +3.5", count-countBefore, sum-sumBefore)
 	}
-	if got := testutil.ToFloat64(metrics.LastSwitchTimestamp); got != 1_700_000_003.5 {
+	if got := testutil.ToFloat64(metrics.LastSwitchTimestamp.WithLabelValues()); got != 1_700_000_003.5 {
 		t.Errorf("last_switch_timestamp_seconds = %v", got)
 	}
 	e.expectCond(v1alpha1.ConditionActiveNodeElected, metav1.ConditionTrue, v1alpha1.ReasonInitial, "n2 became active node: n2 selected")
@@ -890,7 +894,7 @@ func TestSwitchRecordWithoutStartTime(t *testing.T) {
 	if count, _ := histogram(t, metrics.SwitchDuration.WithLabelValues(v1alpha1.ReasonFailover)); count != countBefore {
 		t.Errorf("switch_duration_seconds{Failover} observed %d samples, want none", count-countBefore)
 	}
-	if got := testutil.ToFloat64(metrics.LastSwitchTimestamp); got != 1_700_000_000 {
+	if got := testutil.ToFloat64(metrics.LastSwitchTimestamp.WithLabelValues()); got != 1_700_000_000 {
 		t.Errorf("last_switch_timestamp_seconds = %v", got)
 	}
 }
@@ -965,4 +969,66 @@ func TestEgressNodeProbeDisabled(t *testing.T) {
 		t.Errorf("status.egressNodes = %v, want empty", got)
 	}
 	e.expectCond(v1alpha1.ConditionReady, metav1.ConditionTrue, v1alpha1.ReasonAsExpected, "")
+}
+
+// n1 is active, n2 and n3 do not match egressNodeSelector. After n2 is
+// labelled it becomes available, and a failure of n1 switches to n2.
+func TestStateLogsAndFailoverToNewlyLabelledNode(t *testing.T) {
+	e := newEnv(t, newEGWHA("n1"), healthy("n1"),
+		testNode{"n2", false, true, true, true}, testNode{"n3", false, true, true, true})
+	p := &fakeProber{results: map[string]probe.Result{}}
+	e.r.Prober = p
+	e.labelNode("n1")
+	e.agentReports("n1", true, v1alpha1.ReasonEgressIPsConfigured, "configured")
+	e.logs = &[]string{}
+	find := func(subs ...string) []string {
+		var out []string
+		for _, l := range *e.logs {
+			if all(l, subs) && strings.Contains(l, `"v"=0`) {
+				out = append(out, l)
+			}
+		}
+		return out
+	}
+
+	e.reconcile()
+	if got := find(`"msg"="egress gateway state after start"`, `"activeNode"="n1"`, `"egressNodes"={"n1"="available"}`); len(got) != 1 {
+		t.Errorf("first reconcile: state not logged; logs %q", *e.logs)
+	}
+	if got := find("egress node added"); len(got) != 0 {
+		t.Errorf("first reconcile logs each egress node: %q", got)
+	}
+
+	*e.logs = nil
+	e.reconcile()
+	if got := find("egress gateway state"); len(got) != 0 {
+		t.Errorf("unchanged state logged again: %q", got)
+	}
+
+	n := &corev1.Node{}
+	if err := e.c.Get(context.Background(), client.ObjectKey{Name: "n2"}, n); err != nil {
+		t.Fatal(err)
+	}
+	n.Labels = map[string]string{"egress": "true"}
+	if err := e.c.Update(context.Background(), n); err != nil {
+		t.Fatal(err)
+	}
+	*e.logs = nil
+	e.reconcile()
+	if got := find(`"msg"="egress node added"`, `"node"="n2"`); len(got) != 1 {
+		t.Errorf("n2 labelled: logs %q", *e.logs)
+	}
+	if got := find(`"msg"="egress gateway state"`, `"egressNodes"={"n1"="available" "n2"="available"}`); len(got) != 1 {
+		t.Errorf("n2 labelled: state not logged; logs %q", *e.logs)
+	}
+
+	p.fail("n1", 3)
+	*e.logs = nil
+	e.reconcile()
+	if got := e.egw().Spec.ActiveNode; got != "n2" {
+		t.Fatalf("activeNode = %q after n1 failed, want n2", got)
+	}
+	if got := find(`"msg"="egress gateway state"`, `"activeNode"="n2"`); len(got) != 1 {
+		t.Errorf("failover: state not logged; logs %q", *e.logs)
+	}
 }

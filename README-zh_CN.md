@@ -112,7 +112,7 @@ spec:
 
 - [快速开始](docs/get-started.md)：安装、创建被管理的 policy、验证和主备切换。
 - [设计文档](docs/design.md)：故障检测和切换的原理。
-- [Metrics](docs/metrics.md)：controller 和 agent 的 metrics，以及告警规则示例。
+- [Metrics](docs/metrics.md)：controller 和 agent 的 metrics、Grafana 面板，以及告警规则示例。
 - [Cilium Egress Gateway 行为分析](docs/reference/cilium-behavior.md)：本项目依赖的 Cilium 行为。
 - [设计细节](docs/reference/design-details.md)：CRD 字段、探测、webhook、RBAC 和方案选择。
 - [开发指南](docs/development.md)：构建、单元测试、e2e 测试和发布。

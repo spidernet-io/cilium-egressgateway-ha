@@ -138,7 +138,7 @@ See the [design doc](docs/design.md#7-限制与风险) for all limitations and r
 
 - [Get started](docs/get-started.md): install, create a managed policy, verify and switch.
 - [Design](docs/design.md): how failure detection and the switch work.
-- [Metrics](docs/metrics.md): controller and agent metrics, and alert rule examples.
+- [Metrics](docs/metrics.md): controller and agent metrics, the Grafana dashboard, and alert rule examples.
 - [Cilium behavior](docs/reference/cilium-behavior.md): the Cilium behavior that this project depends on.
 - [Design details](docs/reference/design-details.md): CRD fields, probes, webhook, RBAC and design choices.
 - [Development](docs/development.md): build, unit tests, e2e tests and release.

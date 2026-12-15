@@ -551,7 +551,8 @@ func TestRoleLogs(t *testing.T) {
 		want   [][]string
 	}{
 		{"first sync as standby", "node2", [][]string{
-			{`"msg"="synced with the API server"`, `"role"="standby"`, `"activeNode"="node2"`},
+			{`"msg"="synced with the API server"`, `"role"="standby"`, `"activeNode"="node2"`, `"egressNode"=true`},
+			{`"msg"="no egress IPs held by this standby node"`},
 		}},
 		{"steady standby", "node2", nil},
 		{"active node moves to another node", "node3", [][]string{
@@ -559,15 +560,15 @@ func TestRoleLogs(t *testing.T) {
 		}},
 		{"becomes active", node, [][]string{
 			{`"msg"="role changed"`, `"role"="active"`, `"previousRole"="standby"`},
-			{`"msg"="added egress IP"`},
-			{`"msg"="egress IPs in effect"`, `"interface"="eth0"`, `"egressIPs"=["172.18.0.200"]`},
+			{`"msg"="egress IPs checked"`, `"interface"="eth0"`, `"desired"=["172.18.0.200"]`, `"alreadyConfigured"=[]`,
+				`"added"=["172.18.0.200"]`, `"egressIPs"=["172.18.0.200"]`, `"reason"="EgressIPsConfigured"`},
 			{`"msg"="GatewayReady changed"`},
 		}},
 		{"steady active", node, nil},
 		{"no active node elected", "", [][]string{
 			{`"msg"="role changed"`, `"role"="standby"`, `"activeNode"=""`, `"previousRole"="active"`},
 			{`"msg"="no active node elected yet, acting as standby"`},
-			{`"msg"="removed egress IP"`},
+			{`"msg"="released egress IPs held by this standby node"`, `"removed"=["eth0/172.18.0.200"]`},
 		}},
 	}
 	for _, s := range steps {
@@ -590,7 +591,7 @@ func TestRoleLogs(t *testing.T) {
 }
 
 // After a restart the egress IPs and the status are kept, so nothing changes,
-// but the role and the egress IPs in effect are still logged once.
+// but the role and the egress IPs found on the interface are still logged once.
 func TestActiveNodeLogsAfterRestart(t *testing.T) {
 	e := newEnv(t, nil, egwha(node), policy("a", "172.18.0.200", true), policy("b", "172.18.0.201", true))
 	if err := e.reconcile(t); err != nil {
@@ -606,8 +607,9 @@ func TestActiveNodeLogsAfterRestart(t *testing.T) {
 	}
 	logs := e.logs
 	for _, subs := range [][]string{
-		{`"msg"="synced with the API server"`, `"role"="active"`, `"activeNode"="node1"`},
-		{`"msg"="egress IPs in effect"`, `"egressIPs"=["172.18.0.200" "172.18.0.201"]`, `"reason"="EgressIPsConfigured"`},
+		{`"msg"="synced with the API server"`, `"role"="active"`, `"activeNode"="node1"`, `"egressNode"=true`},
+		{`"msg"="egress IPs checked"`, `"alreadyConfigured"=["172.18.0.200" "172.18.0.201"]`, `"added"=[]`,
+			`"egressIPs"=["172.18.0.200" "172.18.0.201"]`, `"reason"="EgressIPsConfigured"`},
 		{`"msg"="GatewayReady unchanged since last run"`, `"status"="True"`},
 	} {
 		e.logs = logs
@@ -617,5 +619,68 @@ func TestActiveNodeLogsAfterRestart(t *testing.T) {
 	}
 	if len(logs) != 3 {
 		t.Errorf("logs = %q", logs)
+	}
+}
+
+// A node that does not match spec.egressNodeSelector stays a standby and
+// releases egress IPs left on it. Once labelled, it can become the active node
+// without restarting the agent.
+func TestEgressNodeLogs(t *testing.T) {
+	e := newEnv(t, nil, egwha("node2"), policy("a", "172.18.0.200", true))
+	setLabels := func(l map[string]string) {
+		t.Helper()
+		n := &corev1.Node{}
+		if err := e.c.Get(context.Background(), client.ObjectKey{Name: node}, n); err != nil {
+			t.Fatal(err)
+		}
+		n.Labels = l
+		if err := e.c.Update(context.Background(), n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setLabels(nil)
+	e.ops.ifaces["eth0"] = []netip.Addr{ip200}
+
+	steps := []struct {
+		name   string
+		labels map[string]string
+		active string
+		want   [][]string
+	}{
+		{"not an egress node", nil, "node2", [][]string{
+			{`"msg"="synced with the API server"`, `"role"="standby"`, `"egressNode"=false`},
+			{`"msg"="node is not an egress node: its labels do not match spec.egressNodeSelector`, `"egressNodeSelector"="egress=true"`},
+			{`"msg"="released egress IPs held by this standby node"`, `"removed"=["eth0/172.18.0.200"]`},
+		}},
+		{"steady", nil, "node2", nil},
+		{"labelled", map[string]string{"egress": "true"}, "node2", [][]string{
+			{`"msg"="node is an egress node now: its labels match spec.egressNodeSelector"`},
+		}},
+		{"chosen as the active node", map[string]string{"egress": "true"}, node, [][]string{
+			{`"msg"="role changed"`, `"role"="active"`, `"egressNode"=true`},
+			{`"msg"="egress IPs checked"`, `"added"=["172.18.0.200"]`},
+			{`"msg"="GatewayReady changed"`},
+		}},
+	}
+	for _, s := range steps {
+		setLabels(s.labels)
+		e.setActiveNode(t, s.active)
+		if err := e.reconcile(t); err != nil {
+			t.Fatal(err)
+		}
+		logs := e.logs
+		if len(logs) != len(s.want) {
+			t.Fatalf("%s: logs = %q", s.name, logs)
+		}
+		for i, subs := range s.want {
+			e.logs = logs[i : i+1]
+			if len(e.takeLogs(subs...)) != 1 {
+				t.Errorf("%s: log %d = %q, want %q", s.name, i, logs[i], subs)
+			}
+		}
+		e.logs = nil
+	}
+	if !slices.Equal(e.ops.ifaces["eth0"], []netip.Addr{ip200}) {
+		t.Errorf("eth0 = %v", e.ops.ifaces["eth0"])
 	}
 }
